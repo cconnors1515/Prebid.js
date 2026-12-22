@@ -802,7 +802,12 @@ function collectConsent() {
   if (gpp) {
     consent.gppString = gpp.gppString;
     consent.gppSid = gpp.applicableSections;
-    consent.gppSections = Object.fromEntries(Object.entries(gpp.parsedSections || {}).filter(([name]) => name.startsWith('us')));
+    try {
+      // A copy as data at the auction: the CMP's own objects may change later or not serialise (SEC-0107).
+      consent.gppSections = JSON.parse(JSON.stringify(Object.fromEntries(Object.entries(gpp.parsedSections || {}).filter(([name]) => name.startsWith('us')))));
+    } catch (e) {
+      consent.gppSections = null;
+    }
   }
   const usp = uspDataHandler.getConsentData();
   if (usp) {
