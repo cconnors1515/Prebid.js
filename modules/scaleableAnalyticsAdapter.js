@@ -4,7 +4,7 @@
  * render events are included; flushes in-flight auctions via sendBeacon on unload.
  */
 
-import { deepAccess, logError, logInfo, logWarn, deepClone } from '../src/utils.js';
+import { generateUUID, logError, logInfo, logWarn, deepClone } from '../src/utils.js';
 import buildAdapter from '../libraries/analyticsAdapter/AnalyticsAdapter.js';
 import adapterManager, {
   coppaDataHandler,
@@ -20,9 +20,11 @@ import { MODULE_TYPE_ANALYTICS } from '../src/activities/modules.js';
 
 const ANALYTICS_VERSION = '3.0.0';
 const PROVIDER_NAME = 'scaleable';
-export const DEFAULT_ENDPOINT = 'https://ingest.scaleable.ai/api/ingest/auction';
+export const ENDPOINT = 'https://ingest.scaleable.ai/api/ingest/auction';
 // Wait after AUCTION_END so GAM's slotRenderEnded and late BID_WON events land.
 export const DEFAULT_AUCTION_END_DELAY = 1500;
+const GROUPS = ['ours', 'current'];
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const log = getLogger();
 
@@ -138,7 +140,9 @@ export const log = getLogger();
  * @property {string} [tcfConsentString]
  * @property {string} [gppString]
  * @property {number[]} [gppSid]
+ * @property {Object<string, Object|Object[]>} [gppSections] - Prebid's decoded US GPP sections, as held
  * @property {string} [usPrivacy]
+ * @property {*} [gpc] - Prebid's `regs.ext.gpc`, as held
  */
 
 /**
@@ -159,6 +163,8 @@ export const log = getLogger();
  * @typedef {Object} AuctionRecord
  * @property {string} auctionId
  * @property {string} siteId
+ * @property {string} pageViewId - one per page load
+ * @property {'ours'|'current'} [group] - Prebid's `analyticsLabels.sclGroup`
  * @property {string} analyticsVersion
  * @property {string} pbjsVersion
  * @property {number} startTime
@@ -177,7 +183,7 @@ export const log = getLogger();
  * @property {string} provider - 'scaleable'
  * @property {Object} options
  * @property {string} options.siteId - Required
- * @property {string} [options.endpoint=DEFAULT_ENDPOINT]
+ * @property {string} [options.pageViewId] - set by Scaleable's wrapper only: a UUID new on every page load
  * @property {number} [options.auctionEndDelay=DEFAULT_AUCTION_END_DELAY]
  * @property {number} [options.sampling] - 0..1; passed through to the base class
  */
@@ -188,31 +194,29 @@ export const locals = {
   auctions: {},
   /** @type {Object<string, ReturnType<typeof setTimeout>>} */
   flushTimers: {},
-  /** @type {string} */
-  endpoint: DEFAULT_ENDPOINT,
   /** @type {string|null} */
   siteId: null,
   /** @type {number} */
   auctionEndDelay: DEFAULT_AUCTION_END_DELAY,
-  /** @type {((event: Event) => void) | null} */
-  unloadHandler: null,
   /** @type {{slotRenderEnded?: Function, impressionViewable?: Function}} */
   gamHandlers: {},
+  gamSubscribed: false,
+  /** @type {string|null} Once per page load, so reset() keeps it across disable and re-enable. */
+  pageViewId: null,
   reset() {
     Object.keys(this.flushTimers).forEach(id => clearTimeout(this.flushTimers[id]));
     this.auctions = {};
     this.flushTimers = {};
-    this.endpoint = DEFAULT_ENDPOINT;
     this.siteId = null;
     this.auctionEndDelay = DEFAULT_AUCTION_END_DELAY;
-    this.unloadHandler = null;
     this.gamHandlers = {};
+    this.gamSubscribed = false;
   }
 };
 
 const analyticsAdapter = Object.assign(
-  buildAdapter({ analyticsType: 'endpoint' }),
-  { track: analyticEventHandler }
+  buildAdapter({ analyticsType: 'endpoint', flushOnPageHide: true }),
+  { track: analyticEventHandler, onPageHide: flushAllAuctions }
 );
 
 analyticsAdapter.originEnableAnalytics = analyticsAdapter.enableAnalytics;
@@ -232,21 +236,11 @@ function enableAnalyticsWrapper(config) {
   }
 
   locals.siteId = options.siteId;
-  locals.endpoint = typeof options.endpoint === 'string' && /^https?:\/\//.test(options.endpoint)
-    ? options.endpoint
-    : DEFAULT_ENDPOINT;
+  locals.pageViewId = locals.pageViewId ||
+    (typeof options.pageViewId === 'string' && UUID_RE.test(options.pageViewId) ? options.pageViewId : generateUUID());
   locals.auctionEndDelay = (typeof options.auctionEndDelay === 'number' && options.auctionEndDelay >= 0)
     ? options.auctionEndDelay
     : DEFAULT_AUCTION_END_DELAY;
-
-  locals.unloadHandler = (/** @type {Event} */ ev) => {
-    if (ev.type === 'visibilitychange' && document.visibilityState !== 'hidden') return;
-    flushAllAuctions();
-  };
-  if (typeof window !== 'undefined' && window.addEventListener) {
-    window.addEventListener('pagehide', locals.unloadHandler);
-    document.addEventListener('visibilitychange', locals.unloadHandler);
-  }
 
   subscribeToGamSlotEvents();
 
@@ -254,10 +248,6 @@ function enableAnalyticsWrapper(config) {
 }
 
 function disableAnalyticsWrapper() {
-  if (locals.unloadHandler && typeof window !== 'undefined' && window.removeEventListener) {
-    window.removeEventListener('pagehide', locals.unloadHandler);
-    document.removeEventListener('visibilitychange', locals.unloadHandler);
-  }
   unsubscribeFromGamSlotEvents();
   locals.reset();
   analyticsAdapter.originDisableAnalytics();
@@ -266,10 +256,10 @@ function disableAnalyticsWrapper() {
 }
 
 // GAM (googletag) slot tracking: enrich the winning bid with line item /
-// advertiser / creative IDs and a viewability flag.
+// advertiser / creative IDs and a viewability flag. Uses the page's googletag only once it exists.
 function subscribeToGamSlotEvents() {
-  if (typeof window === 'undefined') return;
-  window.googletag = window.googletag || { cmd: [] };
+  if (locals.gamSubscribed || typeof window.googletag?.cmd?.push !== 'function') return;
+  locals.gamSubscribed = true;
   window.googletag.cmd.push(function () {
     try {
       const pubads = window.googletag.pubads();
@@ -360,12 +350,12 @@ function onGamImpressionViewable(event) {
 /**
  * @param {{eventType: string, args: any}} payload
  */
-function analyticEventHandler({ eventType, args }) {
+function analyticEventHandler({ eventType, args, labels }) {
   if (!locals.siteId) return;
 
   switch (eventType) {
     case EVENTS.AUCTION_INIT:
-      onAuctionInit(args);
+      onAuctionInit(args, labels);
       break;
     case EVENTS.BID_REQUESTED:
       onBidRequested(args);
@@ -410,8 +400,9 @@ function analyticEventHandler({ eventType, args }) {
 
 /**
  * @param {{auctionId: string, adUnits: Array<Object>, timestamp?: number, auctionStart?: number, timeout?: number, bidderRequests?: Array<Object>}} args
+ * @param {Object<string, *>} [labels] - Prebid's analytics labels
  */
-function onAuctionInit(args) {
+function onAuctionInit(args, labels) {
   if (!args || typeof args.auctionId !== 'string' || !Array.isArray(args.adUnits)) {
     log.warn('AUCTION_INIT missing fields; skipping');
     return;
@@ -419,14 +410,18 @@ function onAuctionInit(args) {
 
   const startTime = args.timestamp || args.auctionStart || Date.now();
   const metadata = buildMetadata(startTime);
-  const siteContext = deepAccess(args, 'bidderRequests.0.ortb2.site.ext.data');
-  if (siteContext && typeof siteContext === 'object') {
-    metadata.siteContext = siteContext;
+  const ortb2 = args.bidderRequests?.[0]?.ortb2;
+  if (ortb2?.site?.ext?.data && typeof ortb2.site.ext.data === 'object') {
+    metadata.siteContext = ortb2.site.ext.data;
   }
+  if (ortb2?.regs?.ext?.gpc !== undefined) metadata.consent.gpc = ortb2.regs.ext.gpc;
+  subscribeToGamSlotEvents();
 
   locals.auctions[args.auctionId] = {
     auctionId: args.auctionId,
     siteId: locals.siteId,
+    pageViewId: locals.pageViewId,
+    group: GROUPS.includes(labels?.sclGroup) ? labels.sclGroup : undefined,
     analyticsVersion: ANALYTICS_VERSION,
     pbjsVersion: '$prebid.version$',
     startTime,
@@ -434,7 +429,7 @@ function onAuctionInit(args) {
     metadata,
     adUnits: args.adUnits.map(au => ({
       code: au.code,
-      gpid: deepAccess(au, 'ortb2Imp.ext.gpid'),
+      gpid: au.ortb2Imp?.ext?.gpid,
       mediaTypes: Object.keys(au.mediaTypes || {}),
       sizes: (au.sizes || []).map(s => Array.isArray(s) ? s.join('x') : String(s)),
       bids: []
@@ -540,12 +535,12 @@ function onNoBid(args) {
  * @param {{bidderRequest?: {auctionId: string, bidderCode: string}, error?: any}} args
  */
 function onBidderError(args) {
-  const auctionId = deepAccess(args, 'bidderRequest.auctionId');
+  const auctionId = args?.bidderRequest?.auctionId;
   const auction = auctionId && locals.auctions[auctionId];
   if (!auction) return;
   auction.bidderErrors = auction.bidderErrors || [];
   auction.bidderErrors.push({
-    bidder: deepAccess(args, 'bidderRequest.bidderCode') || 'unknown',
+    bidder: args.bidderRequest.bidderCode || 'unknown',
     error: formatBidderError(args.error)
   });
 }
@@ -725,20 +720,20 @@ function finalizeAndSend(auctionId) {
 
   const body = JSON.stringify(auction);
   // Prefer sendBeacon; fall back to ajax when it refuses (payload too large / unsupported).
-  if (sendBeacon(locals.endpoint, body)) {
+  if (sendBeacon(ENDPOINT, body)) {
     log.info(`Auction report sent (${auctionId})`);
     return;
   }
   ajax(
-    locals.endpoint,
+    ENDPOINT,
     () => log.info(`Auction report sent via ajax fallback (${auctionId})`),
     body,
-    { method: 'POST', contentType: 'application/json', withCredentials: false }
+    { method: 'POST', withCredentials: false }
   );
 }
 
 /**
- * Synchronously flush in-flight auctions on page unload, tagged `truncated: true`.
+ * Synchronously flush in-flight auctions when Prebid reports the page hidden, tagged `truncated: true`.
  */
 function flushAllAuctions() {
   const coppa = coppaDataHandler.getCoppa();
@@ -752,7 +747,7 @@ function flushAllAuctions() {
     delete locals.auctions[auctionId];
     if (coppa) continue; // COPPA: never transmit
     auction.truncated = true;
-    if (!sendBeacon(locals.endpoint, JSON.stringify(auction))) {
+    if (!sendBeacon(ENDPOINT, JSON.stringify(auction))) {
       log.warn('sendBeacon refused payload; auction lost on unload', auction.auctionId);
     }
   }
@@ -807,6 +802,7 @@ function collectConsent() {
   if (gpp) {
     consent.gppString = gpp.gppString;
     consent.gppSid = gpp.applicableSections;
+    consent.gppSections = Object.fromEntries(Object.entries(gpp.parsedSections || {}).filter(([name]) => name.startsWith('us')));
   }
   const usp = uspDataHandler.getConsentData();
   if (usp) {

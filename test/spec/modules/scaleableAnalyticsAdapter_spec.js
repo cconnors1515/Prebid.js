@@ -1,7 +1,7 @@
 import analyticsAdapter, {
   log,
   locals,
-  DEFAULT_ENDPOINT,
+  ENDPOINT,
   DEFAULT_AUCTION_END_DELAY
 } from 'modules/scaleableAnalyticsAdapter.js';
 
@@ -19,7 +19,7 @@ import * as refererDetection from 'src/refererDetection.js';
 import { config } from 'src/config.js';
 
 const SITE_ID = 'test-site-123';
-const ENDPOINT = 'https://ingest.example.test/auction';
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // Base class debounces queue flush by 100ms; tick past both that and our AUCTION_END delay.
 const TICK_FOR_FLUSH = DEFAULT_AUCTION_END_DELAY + 250;
 
@@ -100,6 +100,7 @@ describe('scaleableAnalyticsAdapter:', function () {
     sandbox.spy(log, 'warn');
     sandbox.spy(log, 'error');
     sandbox.stub(navigator, 'sendBeacon').returns(true);
+    locals.pageViewId = null;
   });
 
   afterEach(function () {
@@ -109,26 +110,23 @@ describe('scaleableAnalyticsAdapter:', function () {
 
   describe('enableAnalytics:', function () {
     it('logs an error and does not enable when siteId is missing', function () {
-      analyticsAdapter.enableAnalytics({ options: { endpoint: ENDPOINT } });
+      analyticsAdapter.enableAnalytics({ options: {} });
       expect(log.error.calledWithMatch(/No siteId provided/)).to.equal(true);
       expect(locals.siteId).to.equal(null);
     });
 
-    it('falls back to DEFAULT_ENDPOINT when endpoint is invalid', function () {
-      analyticsAdapter.enableAnalytics({
-        options: { siteId: SITE_ID, endpoint: 'not-a-url' }
-      });
-      expect(locals.endpoint).to.equal(DEFAULT_ENDPOINT);
-    });
-
-    it('accepts a valid http(s) endpoint override', function () {
-      analyticsAdapter.enableAnalytics({ options: { siteId: SITE_ID, endpoint: ENDPOINT } });
-      expect(locals.endpoint).to.equal(ENDPOINT);
+    it('sends only to the fixed host, whatever options.endpoint says', function () {
+      analyticsAdapter.enableAnalytics({ options: { siteId: SITE_ID, endpoint: 'https://elsewhere.example/x' } });
+      events.emit(EVENTS.AUCTION_INIT, makeAuctionInitArgs('auction-host'));
+      events.emit(EVENTS.AUCTION_END, { auctionId: 'auction-host' });
+      sandbox.clock.tick(TICK_FOR_FLUSH);
+      expect(ENDPOINT).to.equal('https://ingest.scaleable.ai/api/ingest/auction');
+      expect(navigator.sendBeacon.firstCall.args[0]).to.equal(ENDPOINT);
     });
 
     it('applies a custom auctionEndDelay', function () {
       analyticsAdapter.enableAnalytics({
-        options: { siteId: SITE_ID, endpoint: ENDPOINT, auctionEndDelay: 500 }
+        options: { siteId: SITE_ID, auctionEndDelay: 500 }
       });
       expect(locals.auctionEndDelay).to.equal(500);
     });
@@ -137,7 +135,7 @@ describe('scaleableAnalyticsAdapter:', function () {
   describe('event handling:', function () {
     beforeEach(function () {
       analyticsAdapter.enableAnalytics({
-        options: { siteId: SITE_ID, endpoint: ENDPOINT }
+        options: { siteId: SITE_ID }
       });
     });
 
@@ -444,6 +442,7 @@ describe('scaleableAnalyticsAdapter:', function () {
       const req = server.requests.find(r => r.url === ENDPOINT);
       expect(req, 'expected an ajax fallback request to the endpoint').to.exist;
       expect(req.method).to.equal('POST');
+      expect(req.requestHeaders['Content-Type']).to.match(/^text\/plain/);
       expect(JSON.parse(req.requestBody).auctionId).to.equal(auctionId);
     });
 
@@ -602,7 +601,7 @@ describe('scaleableAnalyticsAdapter:', function () {
       sandbox.stub(gdprDataHandler, 'getConsentData').returns({ gdprApplies: true, consentString: 'TCF_STRING' });
       sandbox.stub(gppDataHandler, 'getConsentData').returns({ gppString: 'GPP_STRING', applicableSections: [7] });
       sandbox.stub(uspDataHandler, 'getConsentData').returns('1YNN');
-      analyticsAdapter.enableAnalytics({ options: { siteId: SITE_ID, endpoint: ENDPOINT } });
+      analyticsAdapter.enableAnalytics({ options: { siteId: SITE_ID } });
     });
 
     it('forwards GDPR, GPP and USP signals in metadata.consent', function () {
@@ -633,7 +632,7 @@ describe('scaleableAnalyticsAdapter:', function () {
       };
       // cmd.push executes immediately so subscribe/unsubscribe run synchronously in tests.
       window.googletag = { cmd: { push: (fn) => fn() }, pubads: () => pubads };
-      analyticsAdapter.enableAnalytics({ options: { siteId: SITE_ID, endpoint: ENDPOINT } });
+      analyticsAdapter.enableAnalytics({ options: { siteId: SITE_ID } });
     });
 
     afterEach(function () {
@@ -745,17 +744,28 @@ describe('scaleableAnalyticsAdapter:', function () {
       expect(gamHandlers.impressionViewable).to.equal(undefined);
     });
 
+    it('never creates window.googletag, and subscribes at a later auction once the page has it', function () {
+      analyticsAdapter.disableAnalytics();
+      delete window.googletag;
+      analyticsAdapter.enableAnalytics({ options: { siteId: SITE_ID } });
+      expect(window.googletag).to.equal(undefined);
+      window.googletag = { cmd: { push: (fn) => fn() }, pubads: () => ({ addEventListener: (type, cb) => { gamHandlers[type] = cb; } }) };
+      events.emit(EVENTS.AUCTION_INIT, makeAuctionInitArgs('auction-gam-late'));
+      sandbox.clock.tick(200);
+      expect(gamHandlers.slotRenderEnded).to.be.a('function');
+    });
+
     it('logs a warning when GAM subscription throws', function () {
       analyticsAdapter.disableAnalytics();
       window.googletag = { cmd: { push: (fn) => fn() }, pubads: () => { throw new Error('not ready'); } };
-      analyticsAdapter.enableAnalytics({ options: { siteId: SITE_ID, endpoint: ENDPOINT } });
+      analyticsAdapter.enableAnalytics({ options: { siteId: SITE_ID } });
       expect(log.warn.calledWithMatch(/Failed to subscribe to GAM slot events/)).to.equal(true);
     });
   });
 
   describe('Prebid Server seat non-bids:', function () {
     beforeEach(function () {
-      analyticsAdapter.enableAnalytics({ options: { siteId: SITE_ID, endpoint: ENDPOINT } });
+      analyticsAdapter.enableAnalytics({ options: { siteId: SITE_ID } });
     });
 
     function serverBidRequested(auctionId, bidder = 'serverBidder', bidId = 'srv-1') {
@@ -817,6 +827,109 @@ describe('scaleableAnalyticsAdapter:', function () {
       sandbox.clock.tick(TICK_FOR_FLUSH);
 
       expect(lastBeaconPayload().adUnits[0].bids.every(b => b.bidder !== 'serverBidder')).to.equal(true);
+    });
+  });
+
+  describe('AC-004.83 stack label, page view number and consent as Prebid holds it:', function () {
+    const WRAPPER_PVID = '3f2504e0-4f89-41d3-9a0c-0305e82c3301';
+
+    function runAuction(auctionId, init = makeAuctionInitArgs(auctionId)) {
+      events.emit(EVENTS.AUCTION_INIT, init);
+      events.emit(EVENTS.AUCTION_END, { auctionId });
+      sandbox.clock.tick(TICK_FOR_FLUSH);
+      return lastBeaconPayload();
+    }
+
+    function withGpc(auctionId, gpc) {
+      return Object.assign(makeAuctionInitArgs(auctionId), { bidderRequests: [{ ortb2: { regs: { ext: { gpc } } } }] });
+    }
+
+    afterEach(function () {
+      config.setConfig({ analyticsLabels: {} });
+    });
+
+    it('(a) keeps one page view number across disable and re-enable on one page load', function () {
+      analyticsAdapter.enableAnalytics({ options: { siteId: SITE_ID } });
+      const first = runAuction('auction-pv-1').pageViewId;
+      analyticsAdapter.disableAnalytics();
+      analyticsAdapter.enableAnalytics({ options: { siteId: SITE_ID, pageViewId: WRAPPER_PVID } });
+      const second = runAuction('auction-pv-2').pageViewId;
+      expect(first).to.match(UUID_RE);
+      expect(second).to.equal(first);
+      expect(Object.keys(window).filter(k => { try { return window[k] === first; } catch (e) { return false; } })).to.deep.equal([]);
+    });
+
+    it('(a) takes a UUID from the options, and ignores one that is not a UUID', function () {
+      analyticsAdapter.enableAnalytics({ options: { siteId: SITE_ID, pageViewId: WRAPPER_PVID.toUpperCase() } });
+      expect(runAuction('auction-pv-given').pageViewId).to.equal(WRAPPER_PVID.toUpperCase());
+      for (const bad of ['user-123', `${WRAPPER_PVID}x`, 42, { toString: () => WRAPPER_PVID }]) {
+        analyticsAdapter.disableAnalytics();
+        locals.pageViewId = null;
+        analyticsAdapter.enableAnalytics({ options: { siteId: SITE_ID, pageViewId: bad } });
+        const pvid = runAuction('auction-pv-bad').pageViewId;
+        expect(pvid).to.match(UUID_RE);
+        expect(pvid).to.not.equal(WRAPPER_PVID);
+      }
+    });
+
+    it('records the stack label only when it is ours or current', function () {
+      analyticsAdapter.enableAnalytics({ options: { siteId: SITE_ID } });
+      const cases = [['ours', 'ours'], ['current', 'current'], ['OURS', undefined], ['<b>', undefined], [1, undefined]];
+      cases.forEach(([label, expected], i) => {
+        config.setConfig({ analyticsLabels: { sclGroup: label } });
+        const payload = runAuction(`auction-group-${i}`);
+        expect(payload.group).to.equal(expected);
+        if (expected === undefined) expect(payload).to.not.have.property('group');
+      });
+      config.setConfig({ analyticsLabels: {} });
+      expect(runAuction('auction-group-none')).to.not.have.property('group');
+    });
+
+    it('(b) carries the GPC flag from the first bidder request, and nothing when there is none', function () {
+      analyticsAdapter.enableAnalytics({ options: { siteId: SITE_ID } });
+      expect(runAuction('auction-gpc-on', withGpc('auction-gpc-on', '1')).metadata.consent.gpc).to.equal('1');
+      expect(runAuction('auction-gpc-off').metadata.consent).to.not.have.property('gpc');
+    });
+
+    it('(c) carries the decoded US GPP sections unchanged, {} when there are none, and nothing without GPP', function () {
+      const usnat = { Version: 1, SaleOptOut: 1, Gpc: false };
+      const usca = [{ Version: 1, SaleOptOut: 2 }, { Gpc: true }];
+      const gpp = sandbox.stub(gppDataHandler, 'getConsentData');
+      gpp.returns({ gppString: 'DBABL~x', applicableSections: [7, 8], parsedSections: { usnat, usca, tcfeuv2: { TcfPolicyVersion: 4 } } });
+      analyticsAdapter.enableAnalytics({ options: { siteId: SITE_ID } });
+      const consent = runAuction('auction-gpp').metadata.consent;
+      expect(consent.gppSections).to.deep.equal({ usnat, usca });
+      expect(consent.gppSid).to.deep.equal([7, 8]);
+      gpp.returns({ gppString: 'DBAA', applicableSections: [-1], parsedSections: {} });
+      expect(runAuction('auction-gpp-empty').metadata.consent.gppSections).to.deep.equal({});
+      gpp.returns(null);
+      expect(runAuction('auction-gpp-none').metadata.consent).to.not.have.property('gppSections');
+    });
+
+    it('(d) reads and writes no browser storage, reads no navigator GPC and calls no consent tool', function () {
+      const storage = ['getItem', 'setItem', 'removeItem', 'key', 'clear'].map(m => sandbox.spy(Storage.prototype, m));
+      const cookie = sandbox.spy(Document.prototype, 'cookie', ['get', 'set']);
+      const gpcRead = sinon.stub().returns(true);
+      Object.defineProperty(navigator, 'globalPrivacyControl', { get: gpcRead, configurable: true });
+      const tools = ['__tcfapi', '__uspapi', '__gpp'].map(name => { window[name] = sinon.spy(); return window[name]; });
+      try {
+        analyticsAdapter.enableAnalytics({ options: { siteId: SITE_ID } });
+        runAuction('auction-storage', withGpc('auction-storage', '1'));
+        analyticsAdapter.disableAnalytics();
+        analyticsAdapter.enableAnalytics({ options: { siteId: SITE_ID } });
+        events.emit(EVENTS.AUCTION_INIT, makeAuctionInitArgs('auction-storage-2'));
+        sandbox.clock.tick(200);
+        window.dispatchEvent(new Event('pagehide'));
+      } finally {
+        delete navigator.globalPrivacyControl;
+        ['__tcfapi', '__uspapi', '__gpp'].forEach(name => delete window[name]);
+      }
+      expect(navigator.sendBeacon.callCount).to.equal(2);
+      storage.forEach(spy => expect(spy.called, spy.displayName || 'storage').to.equal(false));
+      expect(cookie.get.called).to.equal(false);
+      expect(cookie.set.called).to.equal(false);
+      expect(gpcRead.called).to.equal(false);
+      tools.forEach(tool => expect(tool.called).to.equal(false));
     });
   });
 });
